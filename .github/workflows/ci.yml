@@ -1,0 +1,62 @@
+name: CI
+
+on:
+  push:
+    branches: [main]
+  pull_request:
+
+concurrency:
+  group: ci-${{ github.ref }}
+  cancel-in-progress: true
+
+jobs:
+  backend:
+    runs-on: ubuntu-latest
+    defaults:
+      run:
+        working-directory: backend
+
+    services:
+      postgres:
+        image: pgvector/pgvector:pg16
+        env:
+          POSTGRES_USER: kzprice
+          POSTGRES_PASSWORD: kzprice
+          POSTGRES_DB: kzprice_test
+        ports: ["5432:5432"]
+        options: >-
+          --health-cmd "pg_isready -U kzprice -d kzprice_test"
+          --health-interval 3s --health-timeout 3s --health-retries 20
+
+    env:
+      TEST_DATABASE_URL: postgresql+asyncpg://kzprice:kzprice@localhost:5432/kzprice_test
+      REDIS_URL: ""
+
+    steps:
+      - uses: actions/checkout@v4
+
+      - uses: actions/setup-python@v5
+        with:
+          python-version: "3.12"
+          cache: pip
+          cache-dependency-path: backend/pyproject.toml
+
+      - name: Install
+        run: pip install -e ".[dev]"
+
+      - name: Ruff lint
+        run: ruff check .
+
+      - name: Ruff format
+        run: ruff format --check .
+
+      - name: Tests (unit + integration with migrations)
+        run: pytest -v
+
+  docker:
+    runs-on: ubuntu-latest
+    needs: backend
+    steps:
+      - uses: actions/checkout@v4
+      - name: Build backend image
+        run: docker build -t kz-price-backend:ci backend
