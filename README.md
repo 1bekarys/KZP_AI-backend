@@ -3,15 +3,17 @@
 AI-backend для анализа цен на товары с ответами на естественном языке.
 Числа считает **SQL**, контекст ищет **RAG (pgvector)**, а **LLM** выбирает инструменты и формирует ответ с подтверждающими данными.
 
-> Статус: **фаза 1** — каркас, БД, синтетические данные, SQL-аналитика, REST API, тесты, CI.
-> Дальше: фаза 2 (RAG), фаза 3 (LLM-оркестратор), фаза 4 (Streamlit), фаза 5 (GCP).
+> Статус: **фаза 2** — SQL-аналитика и собственный RAG-пайплайн (без LangChain).
+> Дальше: фаза 3 (LLM-оркестратор), фаза 4 (Streamlit), фаза 5 (GCP).
 
-## Архитектура (фаза 1)
+## Архитектура
 
 ```
 FastAPI (api/v1) ─► AnalyticsService ─► Repositories ─► PostgreSQL 16 + pgvector
-                         │
-                         └─► Redis cache (версионные ключи, опционален)
+      │                  └─► Redis cache (версионные ключи, опционален)
+      │
+      ├─► POST /documents ─► arq queue (Redis) ─► worker: chunk → embed → store
+      └─► POST /rag/search ─► embed query → pgvector kNN → context builder [S1..Sn]
 ```
 
 | Слой | Каталог | Ответственность |
@@ -21,11 +23,34 @@ FastAPI (api/v1) ─► AnalyticsService ─► Repositories ─► PostgreSQL 1
 | Data access | `app/repositories` | Весь SQL: оконные функции, CTE, upsert |
 | Модели | `app/db` | SQLAlchemy 2.0 (async), миграции Alembic |
 | Кэш | `app/cache` | Redis; инвалидация через счётчик версии данных |
-| Данные | `app/seed` | Детерминированный генератор синтетической истории цен |
+| RAG | `app/rag` | Чанкинг, эмбеддинги, индексация, поиск, сборка контекста |
+| Воркер | `app/workers` | arq: асинхронная индексация документов |
+| Данные | `app/seed` | Синтетическая история цен и markdown-документы (`app/seed/docs`) |
 
 Окна вида «последние N дней» отсчитываются от последнего дня в данных (`as_of`), поэтому демо-данные не «устаревают».
 
 > Данные синтетические: магазины вымышленные (`*.example`), цены сгенерированы и не отражают реальный рынок.
+
+## RAG-пайплайн (своя реализация)
+
+| Этап | Модуль | Как устроен | Как посмотреть |
+|---|---|---|---|
+| 1. Чанкинг | `rag/chunking.py` | Разделы по markdown-заголовкам → абзацы → предложения → окна слов; жадная упаковка до `CHUNK_MAX_TOKENS`, overlap из последних предложений, слияние мелкого хвоста | `POST /api/v1/rag/chunk-preview` |
+| 2. Эмбеддинги | `rag/embeddings.py` | `VoyageEmbedder` (`voyage-4`, 1024d, `input_type` query/document, батчи, retry на 429/5xx) или офлайн `HashingEmbedder`. К тексту чанка добавляется заголовок «документ — раздел» | `query_embedding_preview` в trace |
+| 3. Хранение | `rag/indexer.py` | `chunks.embedding vector(1024)`, HNSW-индекс `vector_cosine_ops`; у каждого вектора сохраняется модель, поиск идёт только по векторам текущей модели | `GET /api/v1/documents/{id}` |
+| 4. Поиск | `rag/retriever.py` | Cosine kNN в pgvector + фильтры (`product_id`, `doc_type`) + порог `min_score`; эмбеддинги запросов кэшируются в Redis | `POST /api/v1/rag/search` |
+| 5. Контекст | `rag/context.py` | Сортировка по score, дедупликация, бюджет токенов, метки `[S1]..[Sn]` для ссылок на источники | `context` в trace |
+
+RAG не считает статистику: числа отдаёт только SQL-аналитика.
+
+**Эмбеддинги.** По умолчанию используется `hashing` — он работает без ключей, детерминирован и подходит для CI, но учитывает только лексическое совпадение. Для настоящего семантического поиска создайте `./.env` (он в `.gitignore`):
+
+```
+EMBEDDING_PROVIDER=voyage
+VOYAGE_API_KEY=...
+```
+
+После смены провайдера переиндексируйте документы: `docker compose run --rm api python -m app.seed`.
 
 ## Быстрый старт (Docker)
 
@@ -62,8 +87,8 @@ cd backend; $env:TEST_DATABASE_URL="postgresql+asyncpg://kzprice:kzprice@localho
 cd backend; .\.venv\Scripts\ruff check .; .\.venv\Scripts\ruff format --check .
 ```
 
-- `tests/unit` — генератор, статистика, кэш (без БД).
-- `tests/integration` — реальный Postgres: схема строится миграциями Alembic (downgrade → upgrade), затем сид и проверка всех эндпоинтов. Без `TEST_DATABASE_URL` эти тесты пропускаются.
+- `tests/unit` — генератор, статистика, кэш, чанкер, эмбеддеры (Voyage через `httpx.MockTransport`), контекст (без БД).
+- `tests/integration` — реальный Postgres + pgvector: схема строится миграциями Alembic (downgrade → upgrade), затем сид цен и документов и проверка всех эндпоинтов, включая RAG. Без `TEST_DATABASE_URL` эти тесты пропускаются.
 
 CI (`.github/workflows/ci.yml`): Ruff → pytest с сервисом `pgvector/pgvector:pg16` → сборка Docker-образа.
 
@@ -78,13 +103,24 @@ CI (`.github/workflows/ci.yml`): Ruff → pytest с сервисом `pgvector/p
 | GET | `/api/v1/analytics/price-drops?min_drop_pct=10&days=30&category=` | Товары, подешевевшие на N% |
 | GET | `/api/v1/analytics/best-value?category=smartphone` | Рейтинг «цена за балл производительности» |
 | POST | `/api/v1/prices` | Upsert наблюдений цен (идемпотентно по товар/магазин/день), сброс кэша |
+| POST | `/api/v1/documents` | Загрузить документ (202); индексация асинхронно, дубликаты по хэшу → 200 |
+| GET | `/api/v1/documents`, `/documents/{id}`, `/documents/stats` | Статус индексации, чанки документа, сводка |
+| POST / DELETE | `/api/v1/documents/{id}/reindex`, `/documents/{id}` | Переиндексация / удаление |
+| POST | `/api/v1/rag/chunk-preview` | Как текст будет разбит на чанки (ничего не сохраняет) |
+| POST | `/api/v1/rag/search` | Поиск с полным trace: вектор запроса, кандидаты, score, контекст, тайминги |
 | GET | `/health`, `/health/ready` | Liveness / readiness (БД обязательна, Redis опционален) |
 
 Пример: «Как изменилась цена на iPhone 18 за последние три месяца?»
 
 ```powershell
-curl "http://localhost:8000/api/v1/products?q=iphone%2018%20128"
+curl.exe "http://localhost:8000/api/v1/products?q=iphone%2018%20128"
 ```
 ```powershell
-curl "http://localhost:8000/api/v1/products/1/prices?days=90"
+curl.exe "http://localhost:8000/api/v1/products/1/prices?days=90"
+```
+
+Пример RAG: «Почему iPhone 18 Pro дороже?»
+
+```powershell
+curl.exe -X POST http://localhost:8000/api/v1/rag/search -H "Content-Type: application/json" -d '{\"query\": \"Почему iPhone 18 Pro дороже?\", \"top_k\": 3}'
 ```

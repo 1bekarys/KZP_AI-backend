@@ -11,10 +11,14 @@ from datetime import date
 from sqlalchemy import insert, select, text
 from sqlalchemy.ext.asyncio import AsyncSession
 
+from app.core.config import get_settings
 from app.core.logging import setup_logging
 from app.db.models import PricePoint, Product, Store
 from app.db.session import dispose_engine, get_sessionmaker
+from app.rag.documents import chunker_config
+from app.rag.embeddings import build_embedder
 from app.seed.catalog import CATALOG, STORES
+from app.seed.docs_loader import load_documents
 from app.seed.generator import generate_prices
 
 log = logging.getLogger("seed")
@@ -62,14 +66,23 @@ async def main() -> None:
     parser = argparse.ArgumentParser(description="Load synthetic demo data")
     parser.add_argument("--days", type=int, default=180)
     parser.add_argument("--seed", type=int, default=42)
+    parser.add_argument("--skip-docs", action="store_true", help="Do not load/index RAG docs")
     args = parser.parse_args()
 
+    settings = get_settings()
     setup_logging()
+    embedder = build_embedder(settings)
     try:
         async with get_sessionmaker()() as session:
+            # TRUNCATE ... CASCADE in load() also clears documents and chunks.
             n = await load(session, days=args.days, seed=args.seed, end_date=date.today())
-        log.info("Loaded %d stores, %d products, %d price points", len(STORES), len(CATALOG), n)
+            log.info("Loaded %d stores, %d products, %d prices", len(STORES), len(CATALOG), n)
+            if not args.skip_docs:
+                ids = await load_documents(session, embedder, chunker_config())
+                log.info("Indexed %d documents with %s", len(ids), embedder.model_name)
     finally:
+        if hasattr(embedder, "aclose"):
+            await embedder.aclose()
         await dispose_engine()
 
 

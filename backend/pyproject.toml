@@ -13,6 +13,8 @@ dependencies = [
     "alembic>=1.14",
     "pgvector>=0.3.6",
     "redis>=5.2",
+    "httpx>=0.28",
+    "arq>=0.26",
 ]
 
 [project.optional-dependencies]
@@ -36,7 +38,10 @@ target-version = "py312"
 
 [tool.ruff.lint]
 select = ["E", "F", "I", "B", "UP", "SIM", "ASYNC", "RUF"]
-ignore = ["B008"]  # FastAPI Depends() in defaults
+ignore = [
+    "B008",  # FastAPI Depends() in defaults
+    "RUF001", "RUF002", "RUF003",  # Cyrillic text is intentional (RU prompts/docs)
+]
 
 [tool.ruff.lint.isort]
 known-first-party = ["app", "tests"]

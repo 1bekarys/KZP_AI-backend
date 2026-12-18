@@ -64,11 +64,11 @@ class Cache:
             return None
         return json.loads(raw) if raw else None
 
-    async def set_json(self, key: str | None, value: Any) -> None:
+    async def set_json(self, key: str | None, value: Any, ttl: int | None = None) -> None:
         if self.redis is None or key is None:
             return
         try:
-            await self.redis.set(key, json.dumps(value, ensure_ascii=False), ex=self.ttl)
+            await self.redis.set(key, json.dumps(value, ensure_ascii=False), ex=ttl or self.ttl)
         except RedisError as exc:
             log.warning("cache set failed: %s", exc)
 

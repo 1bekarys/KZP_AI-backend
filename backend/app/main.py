@@ -4,6 +4,8 @@ import uuid
 from collections.abc import AsyncIterator
 from contextlib import asynccontextmanager
 
+from arq import create_pool
+from arq.connections import RedisSettings
 from fastapi import FastAPI, Request
 from fastapi.middleware.cors import CORSMiddleware
 from fastapi.responses import JSONResponse
@@ -15,6 +17,7 @@ from app.core.config import get_settings
 from app.core.errors import DomainError
 from app.core.logging import setup_logging
 from app.db.session import dispose_engine, init_engine
+from app.rag.embeddings import build_embedder
 
 log = logging.getLogger("app")
 
@@ -24,8 +27,21 @@ async def lifespan(app: FastAPI) -> AsyncIterator[None]:
     settings = get_settings()
     init_engine()
     app.state.cache = Cache.from_url(settings.redis_url, settings.cache_ttl_seconds)
-    log.info("started env=%s", settings.environment)
+    app.state.embedder = build_embedder(settings)
+    app.state.arq_pool = None
+    if settings.ingest_mode == "queue" and settings.redis_url:
+        app.state.arq_pool = await create_pool(RedisSettings.from_dsn(settings.redis_url))
+    log.info(
+        "started env=%s embedder=%s ingest=%s",
+        settings.environment,
+        app.state.embedder.model_name,
+        settings.ingest_mode,
+    )
     yield
+    if app.state.arq_pool is not None:
+        await app.state.arq_pool.aclose()
+    if hasattr(app.state.embedder, "aclose"):
+        await app.state.embedder.aclose()
     await app.state.cache.close()
     await dispose_engine()
 

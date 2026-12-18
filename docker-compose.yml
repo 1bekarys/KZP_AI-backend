@@ -34,6 +34,10 @@ services:
     environment: &backend-env
       DATABASE_URL: postgresql+asyncpg://kzprice:kzprice@db:5432/kzprice
       REDIS_URL: redis://redis:6379/0
+      INGEST_MODE: queue
+      # Set in ./.env (gitignored): EMBEDDING_PROVIDER=voyage, VOYAGE_API_KEY=...
+      EMBEDDING_PROVIDER: ${EMBEDDING_PROVIDER:-hashing}
+      VOYAGE_API_KEY: ${VOYAGE_API_KEY:-}
     depends_on:
       db:
         condition: service_healthy
@@ -43,6 +47,16 @@ services:
     environment: *backend-env
     ports:
       - "8000:8000"
+    depends_on:
+      migrate:
+        condition: service_completed_successfully
+      redis:
+        condition: service_healthy
+
+  worker:
+    build: ./backend
+    command: arq app.workers.main.WorkerSettings
+    environment: *backend-env
     depends_on:
       migrate:
         condition: service_completed_successfully

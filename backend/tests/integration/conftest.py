@@ -18,7 +18,9 @@ from httpx import ASGITransport, AsyncClient
 from app.cache.redis_cache import Cache
 from app.db.session import dispose_engine, get_sessionmaker, init_engine
 from app.main import app
+from app.rag.embeddings import HashingEmbedder
 from app.seed.__main__ import load
+from app.seed.docs_loader import load_documents
 
 TEST_DB_URL = os.getenv("TEST_DATABASE_URL")
 SEED_END = date(2026, 12, 1)
@@ -54,6 +56,7 @@ async def seeded_db() -> AsyncIterator[None]:
     init_engine(TEST_DB_URL)
     async with get_sessionmaker()() as session:
         await load(session, days=SEED_DAYS, seed=7, end_date=SEED_END)
+        await load_documents(session, HashingEmbedder())
     yield
     await dispose_engine()
 
@@ -62,5 +65,7 @@ async def seeded_db() -> AsyncIterator[None]:
 async def client(seeded_db) -> AsyncIterator[AsyncClient]:
     # ASGITransport skips lifespan: wire state by hand (engine is set up by seeded_db).
     app.state.cache = Cache(None)
+    app.state.embedder = HashingEmbedder()
+    app.state.arq_pool = None
     async with AsyncClient(transport=ASGITransport(app=app), base_url="http://test") as c:
         yield c
