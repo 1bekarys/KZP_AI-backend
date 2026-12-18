@@ -38,6 +38,7 @@ services:
       # Set in ./.env (gitignored): EMBEDDING_PROVIDER=voyage, VOYAGE_API_KEY=...
       EMBEDDING_PROVIDER: ${EMBEDDING_PROVIDER:-hashing}
       VOYAGE_API_KEY: ${VOYAGE_API_KEY:-}
+      ANTHROPIC_API_KEY: ${ANTHROPIC_API_KEY:-}
     depends_on:
       db:
         condition: service_healthy

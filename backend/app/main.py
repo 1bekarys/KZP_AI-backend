@@ -17,6 +17,7 @@ from app.core.config import get_settings
 from app.core.errors import DomainError
 from app.core.logging import setup_logging
 from app.db.session import dispose_engine, init_engine
+from app.llm.client import AnthropicLLM
 from app.rag.embeddings import build_embedder
 
 log = logging.getLogger("app")
@@ -28,6 +29,7 @@ async def lifespan(app: FastAPI) -> AsyncIterator[None]:
     init_engine()
     app.state.cache = Cache.from_url(settings.redis_url, settings.cache_ttl_seconds)
     app.state.embedder = build_embedder(settings)
+    app.state.llm = AnthropicLLM(settings) if settings.llm_enabled else None
     app.state.arq_pool = None
     if settings.ingest_mode == "queue" and settings.redis_url:
         app.state.arq_pool = await create_pool(RedisSettings.from_dsn(settings.redis_url))
@@ -40,6 +42,8 @@ async def lifespan(app: FastAPI) -> AsyncIterator[None]:
     yield
     if app.state.arq_pool is not None:
         await app.state.arq_pool.aclose()
+    if app.state.llm is not None:
+        await app.state.llm.aclose()
     if hasattr(app.state.embedder, "aclose"):
         await app.state.embedder.aclose()
     await app.state.cache.close()

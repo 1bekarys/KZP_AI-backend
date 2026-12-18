@@ -3,8 +3,8 @@
 AI-backend для анализа цен на товары с ответами на естественном языке.
 Числа считает **SQL**, контекст ищет **RAG (pgvector)**, а **LLM** выбирает инструменты и формирует ответ с подтверждающими данными.
 
-> Статус: **фаза 2** — SQL-аналитика и собственный RAG-пайплайн (без LangChain).
-> Дальше: фаза 3 (LLM-оркестратор), фаза 4 (Streamlit), фаза 5 (GCP).
+> Статус: **фаза 3** — SQL-аналитика, собственный RAG-пайплайн и LLM-оркестратор (без LangChain).
+> Дальше: фаза 4 (Streamlit), фаза 5 (GCP).
 
 ## Архитектура
 
@@ -13,7 +13,13 @@ FastAPI (api/v1) ─► AnalyticsService ─► Repositories ─► PostgreSQL 1
       │                  └─► Redis cache (версионные ключи, опционален)
       │
       ├─► POST /documents ─► arq queue (Redis) ─► worker: chunk → embed → store
-      └─► POST /rag/search ─► embed query → pgvector kNN → context builder [S1..Sn]
+      ├─► POST /rag/search ─► embed query → pgvector kNN → context builder [S1..Sn]
+      │
+      └─► POST /ask ─► Orchestrator ⇄ Claude (tool use)
+                          ├─ SQL tools: search_products, get_price_history,
+                          │             find_price_drops, rank_best_value   → evidence Q#
+                          ├─ RAG tool:  search_documents                   → evidence D#
+                          └─ structured answer (JSON) → grounding check → cited response
 ```
 
 | Слой | Каталог | Ответственность |
@@ -23,6 +29,7 @@ FastAPI (api/v1) ─► AnalyticsService ─► Repositories ─► PostgreSQL 1
 | Data access | `app/repositories` | Весь SQL: оконные функции, CTE, upsert |
 | Модели | `app/db` | SQLAlchemy 2.0 (async), миграции Alembic |
 | Кэш | `app/cache` | Redis; инвалидация через счётчик версии данных |
+| LLM | `app/llm` | Инструменты, цикл tool use, промпты, клиент Anthropic, grounding-проверка |
 | RAG | `app/rag` | Чанкинг, эмбеддинги, индексация, поиск, сборка контекста |
 | Воркер | `app/workers` | arq: асинхронная индексация документов |
 | Данные | `app/seed` | Синтетическая история цен и markdown-документы (`app/seed/docs`) |
@@ -30,6 +37,21 @@ FastAPI (api/v1) ─► AnalyticsService ─► Repositories ─► PostgreSQL 1
 Окна вида «последние N дней» отсчитываются от последнего дня в данных (`as_of`), поэтому демо-данные не «устаревают».
 
 > Данные синтетические: магазины вымышленные (`*.example`), цены сгенерированы и не отражают реальный рынок.
+
+## LLM-оркестратор (`POST /api/v1/ask`)
+
+Модель — `claude-opus-5-5` через официальный SDK `anthropic`. Цикл tool use написан вручную (без фреймворков), чтобы каждый шаг попадал в trace.
+
+1. **Вопрос и дата данных** уходят модели. Системный промпт статичен, поэтому он вместе со списком инструментов кэшируется (prompt caching).
+2. **Модель выбирает инструменты.** Схемы аргументов строятся из Pydantic через `anthropic.transform_schema` и передаются со `strict: true`. Модель не пишет SQL: каждый инструмент вызывает готовый use case (`AnalyticsService`, `Retriever`). Ошибки инструментов (несуществующий товар, неверные аргументы) возвращаются модели как `is_error`, а не роняют запрос.
+3. **У каждого результата есть id доказательства:** `Q#` для SQL-данных, `D#` для чанков документов. Числа модель может брать только из `Q#`, документы — только для объяснений.
+4. **Финальный ответ — structured output** (`output_config.format`, JSON-схема `LLMAnswer`): текст с цитатами `[Q1]`, intent, `product_ids`, список доказательств, уверенность, ограничения. Ответ валидируется Pydantic.
+5. **Grounding-проверка** (`llm/grounding.py`): каждое число в ответе (цены, проценты) должно найтись в результатах инструментов, в их аргументах или в самом вопросе, с учётом округления и знака. Ссылки на несуществующие `Q#`/`D#` тоже ловятся. При провале модель получает одну попытку исправить ответ (`LLM_GROUNDING_RETRIES`).
+6. **Ответ API** содержит текст, цитаты с аргументами инструментов и текстом чанков, отчёт grounding, сырые SQL-данные для графиков (`data`), токены и задержку. С `debug=true` добавляется trace: каждый вызов LLM (stop_reason, токены, cache read, мс) и каждый вызов инструмента с входом и выходом.
+
+Защитные механизмы: лимит раундов инструментов (`LLM_MAX_TOOL_ROUNDS`; на последнем раунде инструменты отключаются через `tool_choice: none`), обработка `refusal` и `max_tokens`, server-side refusal fallback (`fallbacks: "default"`, можно отключить через `LLM_REFUSAL_FALLBACK=false`), кэш ответов в Redis, который сбрасывается при обновлении цен. Без учётных данных `/ask` отвечает 503 с понятным сообщением.
+
+**Учётные данные.** Локально: `ant auth login` (вход через браузер в Claude Console) или `ANTHROPIC_API_KEY`. Для Docker: `ANTHROPIC_API_KEY=...` в `./.env`. В облаке — Secret Manager (фаза 5).
 
 ## RAG-пайплайн (своя реализация)
 
@@ -87,8 +109,8 @@ cd backend; $env:TEST_DATABASE_URL="postgresql+asyncpg://kzprice:kzprice@localho
 cd backend; .\.venv\Scripts\ruff check .; .\.venv\Scripts\ruff format --check .
 ```
 
-- `tests/unit` — генератор, статистика, кэш, чанкер, эмбеддеры (Voyage через `httpx.MockTransport`), контекст (без БД).
-- `tests/integration` — реальный Postgres + pgvector: схема строится миграциями Alembic (downgrade → upgrade), затем сид цен и документов и проверка всех эндпоинтов, включая RAG. Без `TEST_DATABASE_URL` эти тесты пропускаются.
+- `tests/unit` — генератор, статистика, кэш, чанкер, эмбеддеры (Voyage через `httpx.MockTransport`), контекст, grounding, параметры запроса к Claude (без БД и сети).
+- `tests/integration` — реальный Postgres + pgvector: схема строится миграциями Alembic (downgrade → upgrade), затем сид цен и документов и проверка всех эндпоинтов, включая RAG и `/ask`. `/ask` тестируется со скриптовым LLM (`tests/fakes.py`): он вызывает настоящие инструменты на настоящей БД и отвечает по их результатам, так что проверяются цикл, grounding с повторной попыткой, ошибки инструментов, лимит раундов, refusal и 503. Без `TEST_DATABASE_URL` эти тесты пропускаются.
 
 CI (`.github/workflows/ci.yml`): Ruff → pytest с сервисом `pgvector/pgvector:pg16` → сборка Docker-образа.
 
@@ -108,6 +130,7 @@ CI (`.github/workflows/ci.yml`): Ruff → pytest с сервисом `pgvector/p
 | POST / DELETE | `/api/v1/documents/{id}/reindex`, `/documents/{id}` | Переиндексация / удаление |
 | POST | `/api/v1/rag/chunk-preview` | Как текст будет разбит на чанки (ничего не сохраняет) |
 | POST | `/api/v1/rag/search` | Поиск с полным trace: вектор запроса, кандидаты, score, контекст, тайминги |
+| POST | `/api/v1/ask` | Вопрос на естественном языке → ответ с цитатами `[Q#]`/`[D#]`, grounding и данными для графиков; `debug=true` добавляет trace |
 | GET | `/health`, `/health/ready` | Liveness / readiness (БД обязательна, Redis опционален) |
 
 Пример: «Как изменилась цена на iPhone 18 за последние три месяца?»
@@ -123,4 +146,10 @@ curl.exe "http://localhost:8000/api/v1/products/1/prices?days=90"
 
 ```powershell
 curl.exe -X POST http://localhost:8000/api/v1/rag/search -H "Content-Type: application/json" -d '{\"query\": \"Почему iPhone 18 Pro дороже?\", \"top_k\": 3}'
+```
+
+Пример LLM: вопрос на естественном языке (нужен `ANTHROPIC_API_KEY`)
+
+```powershell
+curl.exe -X POST http://localhost:8000/api/v1/ask -H "Content-Type: application/json" -d '{\"question\": \"Какой смартфон самый выгодный по цене/производительности?\", \"debug\": true}'
 ```

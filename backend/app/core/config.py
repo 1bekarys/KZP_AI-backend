@@ -37,6 +37,19 @@ class Settings(BaseSettings):
     # "inline": index in a FastAPI background task. "queue": enqueue to the arq worker.
     ingest_mode: Literal["inline", "queue"] = "inline"
 
+    # --- LLM (Anthropic) ---
+    # Credentials: ANTHROPIC_API_KEY, or a local `ant auth login` profile when unset.
+    anthropic_api_key: SecretStr | None = None
+    llm_enabled: bool = True
+    llm_model: str = "claude-opus-5-5"
+    llm_effort: Literal["low", "medium", "high", "xhigh", "max"] = "medium"
+    llm_max_tokens: int = 16000
+    llm_max_tool_rounds: int = 6
+    llm_grounding_retries: int = 1
+    # Server-side refusal fallback (beta): a declined request is re-run on a fallback model.
+    llm_refusal_fallback: bool = True
+    ask_cache_ttl_seconds: int = 600
+
 
 @lru_cache
 def get_settings() -> Settings:
