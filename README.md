@@ -3,12 +3,14 @@
 AI-backend для анализа цен на товары с ответами на естественном языке.
 Числа считает **SQL**, контекст ищет **RAG (pgvector)**, а **LLM** выбирает инструменты и формирует ответ с подтверждающими данными.
 
-> Статус: **фаза 3** — SQL-аналитика, собственный RAG-пайплайн и LLM-оркестратор (без LangChain).
-> Дальше: фаза 4 (Streamlit), фаза 5 (GCP).
+> Статус: **фаза 4** — SQL-аналитика, собственный RAG-пайплайн, LLM-оркестратор (без LangChain) и UI на Streamlit.
+> Дальше: фаза 5 (GCP).
 
 ## Архитектура
 
 ```
+Streamlit UI (frontend/) ── httpx ──► FastAPI REST API (те же эндпоинты, что и для внешних клиентов)
+
 FastAPI (api/v1) ─► AnalyticsService ─► Repositories ─► PostgreSQL 16 + pgvector
       │                  └─► Redis cache (версионные ключи, опционален)
       │
@@ -32,6 +34,7 @@ FastAPI (api/v1) ─► AnalyticsService ─► Repositories ─► PostgreSQL 1
 | LLM | `app/llm` | Инструменты, цикл tool use, промпты, клиент Anthropic, grounding-проверка |
 | RAG | `app/rag` | Чанкинг, эмбеддинги, индексация, поиск, сборка контекста |
 | Воркер | `app/workers` | arq: асинхронная индексация документов |
+| UI | `frontend/kzp_ui` | Streamlit + Plotly; ходит только в REST API |
 | Данные | `app/seed` | Синтетическая история цен и markdown-документы (`app/seed/docs`) |
 
 Окна вида «последние N дней» отсчитываются от последнего дня в данных (`as_of`), поэтому демо-данные не «устаревают».
@@ -74,6 +77,20 @@ VOYAGE_API_KEY=...
 
 После смены провайдера переиндексируйте документы: `docker compose run --rm api python -m app.seed`.
 
+## UI (Streamlit)
+
+Отдельный сервис `frontend/`: в БД и к LLM не ходит, работает только через REST API.
+
+| Раздел | Что показывает |
+|---|---|
+| Вопрос | Вопрос к `/ask`: ответ с цитатами, бейджи уверенности и grounding-проверки, графики по SQL-данным, на которые ссылается ответ. Вкладка **Trace**: таймлайн шагов (LLM-раунды, SQL- и RAG-инструменты), токены, аргументы и результаты каждого инструмента |
+| История цен | Цена по магазинам и минимум по рынку за 30–365 дней, изменение, минимум и максимум |
+| Снижение цен | Товары, подешевевшие на N% за период |
+| Цена / производительность | Рейтинг «₸ за балл производительности» |
+| RAG-поиск | Каждый этап retrieval: вектор запроса, kNN в pgvector, score против `min_score`, итоговый контекст `[S#]` |
+
+У каждого графика есть таблица с теми же данными. Цвета магазинов фиксированы (магазин везде одного цвета), палитра проверена на различимость при дальтонизме. Без `ANTHROPIC_API_KEY` раздел «Вопрос» показывает понятное сообщение, остальные разделы работают.
+
 ## Быстрый старт (Docker)
 
 ```powershell
@@ -85,6 +102,7 @@ docker compose run --rm api python -m app.seed
 
 PostgreSQL из compose доступен на хосте по порту **5433** (чтобы не конфликтовать с локально установленным PostgreSQL на 5432).
 
+- UI: http://localhost:8501
 - Swagger UI: http://localhost:8000/docs
 - Readiness: http://localhost:8000/health/ready
 
@@ -100,6 +118,12 @@ cd backend; python -m venv .venv; .\.venv\Scripts\pip install -e ".[dev]"
 .\.venv\Scripts\alembic upgrade head; .\.venv\Scripts\python -m app.seed; .\.venv\Scripts\uvicorn app.main:app --reload
 ```
 
+UI локально (API должен работать на :8000):
+
+```powershell
+cd frontend; python -m venv .venv; .\.venv\Scripts\pip install -e ".[dev]"; .\.venv\Scripts\streamlit run app.py
+```
+
 ## Тесты и линтинг
 
 ```powershell
@@ -112,7 +136,13 @@ cd backend; .\.venv\Scripts\ruff check .; .\.venv\Scripts\ruff format --check .
 - `tests/unit` — генератор, статистика, кэш, чанкер, эмбеддеры (Voyage через `httpx.MockTransport`), контекст, grounding, параметры запроса к Claude (без БД и сети).
 - `tests/integration` — реальный Postgres + pgvector: схема строится миграциями Alembic (downgrade → upgrade), затем сид цен и документов и проверка всех эндпоинтов, включая RAG и `/ask`. `/ask` тестируется со скриптовым LLM (`tests/fakes.py`): он вызывает настоящие инструменты на настоящей БД и отвечает по их результатам, так что проверяются цикл, grounding с повторной попыткой, ошибки инструментов, лимит раундов, refusal и 503. Без `TEST_DATABASE_URL` эти тесты пропускаются.
 
-CI (`.github/workflows/ci.yml`): Ruff → pytest с сервисом `pgvector/pgvector:pg16` → сборка Docker-образа.
+```powershell
+cd frontend; .\.venv\Scripts\pytest -v; .\.venv\Scripts\ruff check .
+```
+
+- `frontend/tests` — построение графиков и таблиц, клиент API (`httpx.MockTransport`), smoke-тесты всех страниц через Streamlit `AppTest` с подменённым клиентом (включая ответ `/ask` с графиками и Trace и сообщение при 503).
+
+CI (`.github/workflows/ci.yml`): backend (Ruff → pytest с сервисом `pgvector/pgvector:pg16`) и frontend (Ruff → pytest) → сборка обоих Docker-образов.
 
 ## API v1
 
